@@ -1,8 +1,10 @@
 # omp_bk
 
 Implementations of the CEED "bake-off" kernels (sum-factorized
-spectral-element operators) in OpenMP `target` offload, SYCL and the Intel
-Tiny Tensor Compiler (tinytc), plus an Apple AMX version of BK1:
+spectral-element operators; specification in
+[`docs/ceed_bakeoff.md`](docs/ceed_bakeoff.md)) in OpenMP `target` offload,
+SYCL and the Intel Tiny Tensor Compiler (tinytc), plus an Apple AMX version
+of BK1:
 
 | Program | Operator                                   |
 |---------|--------------------------------------------|
@@ -26,6 +28,7 @@ The tree is organized by approach; the file names say the kernel.
 | `amx/` | `BK1_amx.cpp`, `amx.h` (AMX instructions, emulated off Apple Silicon), `scripts/` |
 | `roofline/` | Micro-benchmarks for the roofs: `stream_omp.cpp`, `stream_sycl.cpp` (GPU), `bw_test.cpp`, `amx_pipe.cpp`, `accel_gemm.cpp` (CPU, AMX, macOS) |
 | `scripts/` | Intel GPU build, run and environment; `study/` sweeps and surveys, `plot/`, `profile/` (Advisor, VTune) |
+| `docs/` | `ceed_bakeoff.md`: the CEED specification of the bake-off problems and kernels (copy of the CEED page and of the CEED-MS6 report's formulation) |
 | `results/<machine>/` | Measured CSVs, tables and plots (`a770/`: Intel Arc A770) |
 | `.claude/skills/` | `tinytc-programming/SKILL.md`: a Claude Code skill for the tinytc language, tools and SYCL API (v0.5), with DG2 notes from this repo |
 

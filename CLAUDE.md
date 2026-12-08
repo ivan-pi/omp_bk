@@ -9,6 +9,10 @@ by `make -C cm`, not CMake; see `cm/README.md`), `amx/`
 shared across approaches), `scripts/` (Intel GPU build, run, `study/`,
 `plot/`, `profile/`) and `results/<machine>/`. File names carry the kernel
 (`bk1_*`, `bk5_*`).
+`docs/ceed_bakeoff.md` holds the CEED specification of the bake-off
+problems (BP1-BP6) and kernels (BK1-BK6): a copy of the CEED page, the
+mathematical formulation and metrics of the CEED-MS6 report, and how the
+kernels here relate to it (same sizes and data flow, synthetic basis data).
 For tinytc kernels and host code, use the `tinytc-programming` skill
 (`.claude/skills/`, tinytc 0.5, with notes from the BK3 work on the A770).
 
