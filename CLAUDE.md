@@ -13,7 +13,7 @@ For tinytc kernels and host code, use the `tinytc-programming` skill
 (`.claude/skills/`, tinytc 0.5, with notes from the BK3 work on the A770).
 
 The BK1 kernel lives in `openmp/bk1_sumfact.h`, generic in the arithmetic type
-(float or double); `BK1.cpp` runs it in float. `BK1_ff.cpp` holds its own
+(float or double); `BK1.cpp` runs it in `bk::real` (float by default, double with `-DBK_REAL=double`). `BK1_ff.cpp` holds its own
 float-float kernels with the same interface in double: values are split into
 hi/lo float pairs inside the kernel, the work arrays are separate hi and lo
 float arrays, and the TwoSum/TwoProd helpers come from `float_float.h`, a

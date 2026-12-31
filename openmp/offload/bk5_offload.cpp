@@ -33,7 +33,8 @@
 // Data: pseudo-random in and G (bk::fill_random_test_data), D(i, n) =
 // cos(i * nq + n).  Check: largest difference to a double-precision CPU
 // reference relative to its largest |value|.  GB/s counts in + out + G
-// (F floats per point).
+// (F values per point).  The kernels run in bk::real (float, or double with
+// -DBK_REAL=double).
 
 #include <omp.h>
 
@@ -57,11 +58,13 @@
 
 namespace {
 
+using bk::real;
+
 constexpr int round16(const int n) { return bk::round_up(n, 16); }
 
 // elements per team of the per-point kernel: at most `want`, with the team
-// (one work-item per point) within 1024 and the SLM (4 nq^3 floats per
-// element) within 60 KB
+// (one work-item per point) within 1024 and the SLM (4 nq^3 values of
+// bk::real per element) within 60 KB
 constexpr int pt_batch(const int nq, const int want)
 {
     const int nq3 = nq * nq * nq;
@@ -69,8 +72,8 @@ constexpr int pt_batch(const int nq, const int want)
     if (b * nq3 > 1024) {
         b = 1024 / nq3;
     }
-    if (b * 4 * nq3 * 4 > 61440) {
-        b = 61440 / (16 * nq3);
+    if (b * 4 * nq3 * bk::real_bytes > 61440) {
+        b = 61440 / (4 * nq3 * bk::real_bytes);
     }
     return (b > 1) ? b : 1;
 }
@@ -585,7 +588,7 @@ void bk5_sf(const std::size_t nelmt, const T* __restrict__ D, const T* __restric
 constexpr int sf_batch(const int nq, const int want)
 {
     const int pk = (nq % 2 == 0) ? nq + 1 : nq;
-    const int by_slm = 61440 / (3 * nq * nq * pk * 4);
+    const int by_slm = 61440 / (3 * nq * nq * pk * bk::real_bytes);
     const int b = (want < by_slm) ? want : by_slm;
     return (b > 1) ? b : 1;
 }
@@ -713,7 +716,7 @@ void bk5_cu(const std::size_t nelmt, const T* __restrict__ D, const T* __restric
     }
 }
 
-using kernel_fn = void (*)(std::size_t, const float*, const float*, const float*, float*);
+using kernel_fn = void (*)(std::size_t, const real*, const real*, const real*, real*);
 
 struct variant {
     const char* name;
@@ -723,7 +726,7 @@ struct variant {
 };
 
 #define PT(F, L, IL, B) \
-    {"pt" #F #L "_b" #B, &bk5_pt<float, NQ, F, IL, pt_batch(NQ, B)>, F, IL}
+    {"pt" #F #L "_b" #B, &bk5_pt<real, NQ, F, IL, pt_batch(NQ, B)>, F, IL}
 
 // "fill" teams of exactly P work-items (P a power of two): as many whole
 // elements as fit, at least one (then the team is the points rounded to 16
@@ -735,24 +738,24 @@ constexpr int fill_group(const int nq, const int P)
 }
 
 #define FILL(F, L, IL, P) \
-    {"pt" #F #L "_f" #P, &bk5_pt<float, NQ, F, IL, fill_batch(NQ, P), fill_group(NQ, P)>, F, IL}
+    {"pt" #F #L "_f" #P, &bk5_pt<real, NQ, F, IL, fill_batch(NQ, P), fill_group(NQ, P)>, F, IL}
 
 #define TID(F, L, IL, B, EARLY, X) \
-    {"tid" #F #L #X "_b" #B, &bk5_tid<float, NQ, F, IL, pt_batch(NQ, B), EARLY>, F, IL}
+    {"tid" #F #L #X "_b" #B, &bk5_tid<real, NQ, F, IL, pt_batch(NQ, B), EARLY>, F, IL}
 
 #define SF(F, B, W) \
-    {"sf" #F "c_b" #B "x" #W, &bk5_sf<float, NQ, F, sf_batch(NQ, B), sf_block(NQ, sf_batch(NQ, B), W)>, F, 2}
+    {"sf" #F "c_b" #B "x" #W, &bk5_sf<real, NQ, F, sf_batch(NQ, B), sf_block(NQ, sf_batch(NQ, B), W)>, F, 2}
 
 #define CU(F, B) \
-    {"cu" #F "f_b" #B, &bk5_cu<float, NQ, F, pt_batch(NQ, B)>, F, 0}
+    {"cu" #F "f_b" #B, &bk5_cu<real, NQ, F, pt_batch(NQ, B)>, F, 0}
 
 // in the order they run
 const variant variants[] = {
 #ifndef BK_NO_BASELINES
     // one element per thread: baselines, ~30x slower than the best variants
     // on the A770 at p = 6 (the check is the host reference)
-    {"ref6i", &bk5_ref<float, NQ, 6, true>, 6, true},
-    {"ref9i", &bk5_ref<float, NQ, 9, true>, 9, true},
+    {"ref6i", &bk5_ref<real, NQ, 6, true>, 6, true},
+    {"ref9i", &bk5_ref<real, NQ, 9, true>, 9, true},
 #endif
     PT(6, i, true, 1), PT(6, i, true, 2), PT(6, i, true, 4), PT(6, i, true, 8), PT(6, i, true, 16),
     PT(9, i, true, 1), PT(9, i, true, 2), PT(9, i, true, 4), PT(9, i, true, 8), PT(9, i, true, 16),
@@ -781,24 +784,24 @@ int main(int argc, char** argv)
     const int ntests = (argc > 2) ? std::atoi(argv[2]) : 10;
     g_grid = bk::env_int("BK_TEAMS", 0);
 
-    const std::vector<float> D = bk::make_test_basis<float>(nq, nq);
-    std::vector<float> in(nelmt * nq3);
-    std::vector<float> G6i(nelmt * 6 * nq3);
+    const std::vector<real> D = bk::make_test_basis<real>(nq, nq);
+    std::vector<real> in(nelmt * nq3);
+    std::vector<real> G6i(nelmt * 6 * nq3);
     bk::fill_random_test_data(in, G6i);   // in in [-1, 1], G6i = 1.5 + [-1, 1]
     std::vector<double> ref(in.size());
     bk::reference_bk5(nq, nelmt, D, G6i, in, ref);
     const double big = bk::max_abs(ref);
-    std::vector<float> out(in.size());
-    std::printf("BK5 offload: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d\n", nq - 1, nq, nelmt,
-                nelmt * nq3, ntests);
+    std::vector<real> out(in.size());
+    std::printf("BK5 offload: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d, real = %s\n", nq - 1, nq, nelmt,
+                nelmt * nq3, ntests, bk::real_name());
 
     // G of the variant: G6i itself (6 factors interleaved), or built from it
     // and kept while the next variants use the same (F, layout)
-    std::vector<float> G_built;
+    std::vector<real> G_built;
     std::pair<int, int> built_key{0, -1};
-    const float* d_D = D.data();
-    const float* d_in = in.data();
-    float* d_out = out.data();
+    const real* d_D = D.data();
+    const real* d_in = in.data();
+    real* d_out = out.data();
     const std::size_t n_in = in.size();
     #pragma omp target data map(to: d_D[:nq*nq], d_in[:n_in]) map(alloc: d_out[:n_in])
     {
@@ -811,8 +814,8 @@ int main(int argc, char** argv)
                 G_built = bk::make_bk5_G(G6i, nelmt, nq, v.F, v.layout);
                 built_key = key;
             }
-            const std::vector<float>& G = (key == std::make_pair(6, 1)) ? G6i : G_built;
-            const float* d_G = G.data();
+            const std::vector<real>& G = (key == std::make_pair(6, 1)) ? G6i : G_built;
+            const real* d_G = G.data();
             const std::size_t n_G = G.size();
             double best = 0.0;
             #pragma omp target data map(to: d_G[:n_G])
@@ -822,9 +825,9 @@ int main(int argc, char** argv)
             }
             #pragma omp target update from(d_out[:n_in])
             const double relerr = bk::rel_maxdiff(out, ref, big);
-            const double bytes = sizeof(float) * double(nelmt) * nq3 * (2.0 + v.F);
+            const double bytes = sizeof(real) * double(nelmt) * nq3 * (2.0 + v.F);
             std::printf("%-10s GDoF/s = %7.3f  GB/s = %6.1f  time = %8.3f ms  relerr = %.1e%s\n", v.name,
-                        1e-9 * n_in / best, 1e-9 * bytes / best, 1e3 * best, relerr, bk::fail_mark(relerr));
+                        1e-9 * n_in / best, 1e-9 * bytes / best, 1e3 * best, relerr, bk::fail_mark<real>(relerr));
         }
     }
     return 0;

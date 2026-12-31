@@ -39,6 +39,12 @@
 # in the Ninja job pool bk_gpu, BK_GPU_JOBS at a time (each peaks at about
 # 0.5 GB without the host fallback).
 #
+# BK_REAL (float, the default, or double) is the scalar type of BK1, BK3,
+# BK5 and of the offload and SYCL kernel programs (bk::real, bk_common.h);
+# one precision per build tree, e.g. -B build/pvc-double.  BK1_ff, BK1_amx,
+# bk_tinytc and the roofline benchmarks do not depend on it.  double needs
+# native fp64 on the device: no emulation flag is added for it.
+#
 # No build type is needed: the flags below include -O3, and the benchmark
 # keeps its asserts (no -DNDEBUG).
 
@@ -55,6 +61,10 @@ set(BK_EXTRA_FLAGS "" CACHE STRING "extra compile and link flags of the GPU targ
 set(BK_ORDERS_P "1;2;3;4;5;6;7;8" CACHE STRING "orders p of BK1_<p>, BK3_<p>, BK1_ff_<p>")
 set(BK_ORDERS_BK5 "1;2;3;4;5;6;7" CACHE STRING "orders p of BK5_<p>")
 set(BK_ORDERS_GPU "1;2;3;4;5;6;7;8" CACHE STRING "orders p of the GPU variant programs (bk1_offload_<p>, bk3_sycl_<p>, ...)")
+set(BK_REAL "float" CACHE STRING "scalar type of the kernels (bk::real): float or double")
+set_property(CACHE BK_REAL PROPERTY STRINGS float double)
+set(BK_SG_NARROW "8" CACHE STRING "sub-group size of the narrow (_sg) variants of bk3_sycl: 8, or 16 for GPUs without SIMD8 (Data Center GPU Max)")
+set_property(CACHE BK_SG_NARROW PROPERTY STRINGS 8 16)
 option(BK_ENABLE_OPENMP "OpenMP: threads in the host tree, offload programs in the GPU tree" ON)
 option(BK_ENABLE_SYCL "SYCL programs (GPU tree)" ON)
 option(BK_ENABLE_TINYTC "bk_tinytc (GPU tree; needs tinytc and BK_ENABLE_SYCL)" OFF)
@@ -79,6 +89,16 @@ add_compile_options(-Wall -O3)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     add_compile_options(-fp-model=precise)
 endif()
+
+if(NOT BK_REAL MATCHES "^(float|double)$")
+    message(FATAL_ERROR "BK_REAL=${BK_REAL}: float or double")
+endif()
+if(NOT BK_SG_NARROW MATCHES "^(8|16)$")
+    message(FATAL_ERROR "BK_SG_NARROW=${BK_SG_NARROW}: 8 or 16")
+endif()
+add_compile_definitions(BK_REAL=${BK_REAL})
+add_compile_definitions(BK_SG_NARROW=${BK_SG_NARROW})
+message(STATUS "kernels in ${BK_REAL} (BK_REAL)")
 
 set(BK_INCLUDE ${CMAKE_SOURCE_DIR}/include)
 set(BK_OPENMP ${CMAKE_SOURCE_DIR}/openmp)
@@ -225,7 +245,9 @@ if(BK_ENABLE_OPENMP)
     bk_gpu_orders(bk3_offload openmp/offload/bk3_offload.cpp omp NQ 2 "" ${BK_ORDERS_GPU})
 
     # The A770 has no fp64 hardware: BK1_ff (double reference, float-float
-    # split/join) is compiled with IGC's FP64 emulation.
+    # split/join) is compiled with IGC's FP64 emulation.  This is BK1_ff's
+    # alone and independent of BK_REAL: a BK_REAL=double tree is for a device
+    # with native fp64 and gets no emulation.
     set(dp_compile env IGC_EnableDPEmulation=1 ${CMAKE_CXX_COMPILER_LAUNCHER})
     set(dp_link env IGC_EnableDPEmulation=1 ${CMAKE_CXX_LINKER_LAUNCHER})
     foreach(p IN LISTS BK_ORDERS_P)

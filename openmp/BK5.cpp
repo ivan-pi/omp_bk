@@ -149,8 +149,9 @@ void run_test(const std::size_t nelmt, const int ntests)
 int main(int argc, char** argv)
 {
     const run_args a = parse_args(argc, argv, 3);
+    std::cout << "real = " << real_name() << "\n";
     const bool ok = with_order<1, 7>("polynomial order p", a.order, [&](auto P) {
-        run_test<float, decltype(P)::value + 1>(a.nelmt, a.ntests);
+        run_test<real, decltype(P)::value + 1>(a.nelmt, a.ntests);
     });
     return ok ? 0 : 1;
 }

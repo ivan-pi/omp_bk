@@ -35,10 +35,11 @@ inline void apply_g(const T (&g)[6], const T qr, const T qs, const T qt, T& rr, 
 }
 
 // cu: elements per work-group, at most `want`; SLM (B, D and four nq^3
-// boxes per element) within 60 KB and one work-item per (q, r) within 1024
+// boxes of bk::real per element) within 60 KB and one work-item per (q, r)
+// within 1024
 constexpr int cu_batch(const int nq, const int want)
 {
-    const int by_slm = (61440 / 4 - nq * nq * 2) / (4 * nq * nq * nq);
+    const int by_slm = (61440 / bk::real_bytes - nq * nq * 2) / (4 * nq * nq * nq);
     return std::max(1, std::min({want, by_slm, 1024 / (nq * nq)}));
 }
 
@@ -60,8 +61,8 @@ constexpr box_strides box_dense(const int nq)
 }
 
 // the strides with the fewest SLM bank conflicts over all sf steps for
-// SIMD8 messages (scripts/study/bk3_slm_pad.py); at nq = 9 box_dense is
-// already conflict-free
+// SIMD8 messages of 4-byte values (scripts/study/bk3_slm_pad.py; not
+// searched again for double); at nq = 9 box_dense is already conflict-free
 constexpr box_strides box_padded(const int nq)
 {
     switch (nq) {
@@ -78,11 +79,11 @@ constexpr box_strides box_padded(const int nq)
 
 constexpr box_strides box_layout(const int nq, const bool padded) { return padded ? box_padded(nq) : box_dense(nq); }
 
-// sf: elements per work-group, at most `want`; three boxes within 60 KB and
-// one work-item per (q, r) within 1024
+// sf: elements per work-group, at most `want`; three boxes of bk::real
+// within 60 KB and one work-item per (q, r) within 1024
 constexpr int sf_batch(const int nq, const int want, const bool padded = false)
 {
-    const int by_slm = 61440 / (3 * box_layout(nq, padded).se * 4);
+    const int by_slm = 61440 / (3 * box_layout(nq, padded).se * bk::real_bytes);
     return std::max(1, std::min({want, by_slm, 1024 / (nq * nq)}));
 }
 

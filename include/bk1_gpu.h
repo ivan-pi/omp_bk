@@ -25,11 +25,12 @@ constexpr int plane_batch(const int nq, const int threads)
 
 // the largest batch up to `want` elements per team that fits a 1024-thread
 // work-group (one thread per point of an nq x nq plane per element) and 60 KB
-// of the 64 KB of SLM per Xe-core (two nq^3 float boxes per element)
-constexpr int cap_batch(const int nq, const int want)
+// of the 64 KB of SLM per Xe-core (`boxes` nq^3 boxes of bk::real per
+// element: two, or three for the kernels that also keep JxW there)
+constexpr int cap_batch(const int nq, const int want, const int boxes = 2)
 {
     const int by_threads = 1024 / (nq * nq);
-    const int by_slm = 61440 / (2 * nq * nq * nq * 4);
+    const int by_slm = 61440 / (boxes * nq * nq * nq * bk::real_bytes);
     int b = want;
     if (b > by_threads) {
         b = by_threads;
@@ -53,7 +54,9 @@ constexpr int gs_block(const int nq, const int batch)
 //   D s6->s7 (e,k,q,p)  E s7->s8 (e,k,j,p)
 // dense: no padding.  padded: chosen per order by scripts/study/slm_pad_search.py
 // to spread the lanes of a SIMD16 sub-group over the 16 SLM banks (at the
-// order's best batch; valid for any batch).
+// order's best batch; valid for any batch).  The strides count values, so
+// they index correctly in double too, but they were searched for 4-byte
+// values on the A770 and are not retuned for 8-byte ones.
 struct box_strides {
     int e;
     int a;
@@ -87,7 +90,7 @@ constexpr slm_layout slm_padded(const int nq)
 
 constexpr int imax(const int a, const int b) { return (a > b) ? a : b; }
 
-// floats per element of the two SLM buffers: w0 holds the dense input copy
+// values per element of the two SLM buffers: w0 holds the dense input copy
 // and boxes B, D; w1 holds A, C, E
 constexpr int slm_w0(const int nq, const slm_layout& L)
 {

@@ -48,7 +48,7 @@ constexpr opt_params make_opt_params(const int nq, const int batch, const int bl
     return {nq, batch, block, pad ? bk1gpu::slm_padded(nq) : bk1gpu::slm_dense(nq)};
 }
 
-// floats of local memory per work-group
+// values (of T) of local memory per work-group
 constexpr int opt_lmem(const opt_params& P)
 {
     return P.batch * (bk1gpu::slm_w0(P.nq, P.L) + bk1gpu::slm_w1(P.L));
@@ -87,6 +87,9 @@ struct opt_kernel {
         }
     }
     static_assert(whole_sub_groups(), "whole sub-groups of 16");
+    // the block copies move the values as unsigned integers of their size
+    static_assert(sizeof(T) == sizeof(uint32_t) || sizeof(T) == sizeof(uint64_t), "T is float or double");
+    using bits_t = std::conditional_t<sizeof(T) == sizeof(uint64_t), uint64_t, uint32_t>;
     const T* basis;
     const T* JxW_t;
     const T* in;
@@ -138,7 +141,7 @@ struct opt_kernel {
 
         if constexpr (block_io) {
             // sub-group block loads: each sub-group moves chunks of 4 x its
-            // size contiguous floats, one address per message
+            // size contiguous values, one address per message
             const sycl::sub_group sg = it.get_sub_group();
             const int sgs = static_cast<int>(sg.get_local_linear_range());
             const int sgl = static_cast<int>(sg.get_local_linear_id());
@@ -146,16 +149,16 @@ struct opt_kernel {
             const int nchunks = cb * nm3 / chunk;
             for (int c = static_cast<int>(sg.get_group_linear_id()); c < nchunks;
                  c += static_cast<int>(sg.get_group_linear_range())) {
-                // through uint32_t: in icpx 2026.1, group_load of float
-                // converts the loaded bits as integer values (1.0f -> 1.065e9)
-                static_assert(sizeof(T) == sizeof(uint32_t), "block copies move 32-bit values");
-                sycl::vec<uint32_t, 4> v;
-                syclex::group_load(sg, reinterpret_cast<const uint32_t*>(b_in + c * chunk), v,
+                // through bits_t (uint32_t for float, uint64_t for double): in
+                // icpx 2026.1, group_load of float converts the loaded bits
+                // as integer values (1.0f -> 1.065e9)
+                sycl::vec<bits_t, 4> v;
+                syclex::group_load(sg, reinterpret_cast<const bits_t*>(b_in + c * chunk), v,
                                    syclex::properties{syclex::data_placement_striped, syclex::contiguous_memory,
                                                       syclex::full_group});
                 UNROLL
                 for (int r = 0; r < 4; ++r) {
-                    w0[c * chunk + r * sgs + sgl] = sycl::bit_cast<T>(uint32_t(v[r]));
+                    w0[c * chunk + r * sgs + sgl] = sycl::bit_cast<T>(bits_t(v[r]));
                 }
             }
             for (int i = nchunks * chunk + lid; i < cb * nm3; i += lsz) {
@@ -277,12 +280,12 @@ struct opt_kernel {
             const int nchunks = cb * nm3 / chunk;
             for (int c = static_cast<int>(sg.get_group_linear_id()); c < nchunks;
                  c += static_cast<int>(sg.get_group_linear_range())) {
-                sycl::vec<uint32_t, 4> v;
+                sycl::vec<bits_t, 4> v;
                 UNROLL
                 for (int r = 0; r < 4; ++r) {
-                    v[r] = sycl::bit_cast<uint32_t>(w0[c * chunk + r * sgs + sgl]);
+                    v[r] = sycl::bit_cast<bits_t>(w0[c * chunk + r * sgs + sgl]);
                 }
-                syclex::group_store(sg, v, reinterpret_cast<uint32_t*>(b_out + c * chunk),
+                syclex::group_store(sg, v, reinterpret_cast<bits_t*>(b_out + c * chunk),
                                     syclex::properties{syclex::data_placement_striped, syclex::contiguous_memory,
                                                        syclex::full_group});
             }

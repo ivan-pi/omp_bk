@@ -49,6 +49,7 @@ One build tree per backend: the presets `host` (CPU, any compiler),
 | `BK_ENABLE_SYCL` | `ON` (`gpu-sycl`) | GPU: the SYCL programs (`bk1_sycl_<p>`, ...) |
 | `BK_ENABLE_TINYTC` | `OFF` | GPU: `bk_tinytc`; needs SYCL and a tinytc install (`TINYTC_ROOT`) |
 | `BK_GPU_DEVICE` | `acm-g10` in the GPU presets | ocloc device of the GPU tree (`acm-g10` = Arc A770/A750), or `jit`; empty: host tree |
+| `BK_REAL` | `float` | scalar type of the kernels, `float` or `double`: BK1, BK3, BK5 and the offload and SYCL kernel programs (not `BK1_ff`, `BK1_amx`, `bk_tinytc`, the roofline benchmarks) |
 | `BK_ORDERS_P`, `BK_ORDERS_BK5`, `BK_ORDERS_GPU` | `1;...;8` (BK5: `1;...;7`) | GPU: the orders p built, one binary each |
 | `BK_GPU_IN_ALL` | `ON` | GPU: per-order programs in `all` (off: build them by name) |
 | `BK_GPU_BASELINES` | `OFF` (`a770`: `ON`) | GPU: the one-element-per-thread variants (`bk1_sycl` `elem*` from p = 3, `bk3_offload` `ref`, `bk5_offload` `ref6i`, `ref9i`) |
@@ -109,6 +110,51 @@ cmake --preset gpu-sycl -B build/sycl246 -DBK_ORDERS_GPU="2;4;6"
 export TINYTC_ROOT=<tinytc install>       # or -DTINYTC_ROOT=..., or the install on CMAKE_PREFIX_PATH
 cmake --preset gpu-sycl -DBK_ENABLE_TINYTC=ON && cmake --build build/gpu-sycl --target bk_tinytc
 ```
+
+**Double precision (`BK_REAL`)**
+
+The kernels run in single precision by default (the Arc A770 has no fp64
+hardware). `-DBK_REAL=double` builds them in double, for a GPU with native
+fp64 such as the Data Center GPU Max 1550 (ocloc device `pvc`); one
+precision per build tree, so give the double tree its own directory:
+
+```sh
+cmake --preset gpu-sycl   -B build/pvc-sycl-double   -DBK_GPU_DEVICE=pvc -DBK_REAL=double
+cmake --preset gpu-openmp -B build/pvc-openmp-double -DBK_GPU_DEVICE=pvc -DBK_REAL=double
+cmake --preset host       -B build/host-double       -DBK_REAL=double
+```
+
+No FP64 emulation is involved (`IGC_EnableDPEmulation` stays `BK1_ff`'s
+alone; do not set it for a double tree). Every program names its precision
+in its first line (`real = double`), GB/s counts 8-byte values, and the
+check against the double reference tightens from 1e-5 to 1e-12 (the double
+kernels differ from the reference by the summation order only, about 1e-15).
+`scripts/build.sh` and `scripts/run.sh` are the A770's (`build/a770`,
+single precision); for another tree set `BUILD_DIR` for `run.sh` and build
+with cmake as above.
+
+The GPU Max has no SIMD8: its sub-groups are 16 or 32 wide, and a kernel
+that requires size 8 does not compile for it. `bk3_sycl` requires the narrow
+size on its `_sg` variants, so build it for that device with
+`-DBK_SG_NARROW=16` (default 8); the variants are then named `_sg16`.
+
+The kernels were tuned on the A770 in single precision and are **not
+retuned** for double or for the GPU Max: the batch tables, the sub-group
+sizes (`_sg8`, `_sg16`, `_sg32`) and the SLM padding tables (searched for
+4-byte values against the SLM banks) are as they were. What does follow
+the precision is the SLM budget (60 KB per work-group): batches are capped
+by `sizeof(bk::real)`, so in double a variant named for a batch may run a
+smaller one (`bk3_*` and `bk1_sycl_sc` say so, `sf_b4 = sf_b2`; the others
+run the capped batch under the same name). Against single precision the
+cap starts to bite at: BK1 `b64` from p = 2, `b32` from p = 3, `b16` from
+p = 5, `b8` (and `f512`, `planeC512`) from p = 6, `b4` at p = 8; BK3
+`cu_b4` from p = 6, `cu_b2` at p = 8, `sf_b4` from p = 7; BK5 `b32` from
+p = 4, `b16` from p = 5, `b8` from p = 6, `b4` at p = 8. No variant is
+left out in double.
+
+`BK_SYCL_DEVICE=cpu` runs a SYCL program on the CPU device instead of the
+GPU (a `BK_GPU_DEVICE=jit` build), to check the kernels on a machine
+without a supported GPU; the rates mean nothing there.
 
 Every GPU tree also has the targets `all_<prog>` (every order of a program,
 e.g. `all_bk5_sycl`), `all_openmp`, `all_sycl` and `drivers`. Times are

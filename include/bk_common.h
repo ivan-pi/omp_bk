@@ -18,7 +18,25 @@
 #include <type_traits>
 #include <vector>
 
+// The scalar type of the kernels: float (default) or double, one per build
+// tree (CMake option BK_REAL, passed as -DBK_REAL=<type>).  It is the type
+// of the device arrays of the GPU programs (openmp/offload/, sycl/) and of
+// the openmp/ drivers BK1, BK3 and BK5; every size that depends on it (SLM
+// budgets, GB/s) goes through sizeof(bk::real).  double needs a device with
+// native fp64 (e.g. the GPU Max series, not the Arc A770).
+#ifndef BK_REAL
+#define BK_REAL float
+#endif
+
 namespace bk {
+
+using real = BK_REAL;
+static_assert(std::is_same_v<real, float> || std::is_same_v<real, double>, "BK_REAL is float or double");
+
+constexpr int real_bytes = static_cast<int>(sizeof(real));
+
+// "float" or "double", for the header line of a program's output
+constexpr const char* real_name() { return std::is_same_v<real, double> ? "double" : "float"; }
 
 // ndview: multi-dimensional accessor with compile-time extents, row-major
 // (last index fastest); constexpr, so usable in device code as is.

@@ -17,7 +17,7 @@
 //   _sg16  sub-group size 16 required (otherwise the compiler's choice)
 //   _2d    a 2D range (batches x work-group), as OpenMP offload launches
 // BK_ALIGN=n allocates the device arrays with n-byte alignment.
-// Steps per batch (U, R, S: nq^2 rows of pk floats per element, pk = nq or
+// Steps per batch (U, R, S: nq^2 rows of pk values per element, pk = nq or
 // nq + 1 for even nq, so a k-row stride is odd):
 //   copy   in -> U
 //   A | B  item (e,j,k): R = D_i U along i;  item (e,i,k): S = D_j U along j
@@ -32,7 +32,8 @@
 // Data: pseudo-random in and G (bk::fill_random_test_data), D(i, n) =
 // cos(i * nq + n), as in bk5_offload.cpp.  The check is against a
 // double-precision CPU reference: the largest difference relative to the
-// largest |reference|.  GB/s counts in + out + G (F floats per point).
+// largest |reference|.  GB/s counts in + out + G (F values per point).  The
+// kernels run in bk::real (float, or double with -DBK_REAL=double).
 // Host times include the launch; device times are from event profiling.
 
 #include <sycl/sycl.hpp>
@@ -53,6 +54,8 @@
 #endif
 
 namespace {
+
+using bk::real;
 
 constexpr int round16(const int n) { return bk::round_up(n, 16); }
 
@@ -86,10 +89,11 @@ inline void apply_g(const T (&g)[F], const T qr, const T qs, const T qt, T& rr, 
 
 constexpr int k_stride(const int nq) { return (nq % 2 == 0) ? nq + 1 : nq; }
 
-// elements per work-group: at most `want`, three arrays within 60 KB
+// elements per work-group: at most `want`, three arrays of bk::real within
+// 60 KB
 constexpr int sf_batch(const int nq, const int want)
 {
-    const int by_slm = 61440 / (3 * nq * nq * k_stride(nq) * 4);
+    const int by_slm = 61440 / (3 * nq * nq * k_stride(nq) * bk::real_bytes);
     const int b = (want < by_slm) ? want : by_slm;
     return (b > 1) ? b : 1;
 }
@@ -284,10 +288,10 @@ struct sg16 {
 // harness
 // ---------------------------------------------------------------------------
 struct device_data {
-    float* D;
-    float* G[2];   // G6 and G9 in layout c
-    float* in;
-    float* out;
+    real* D;
+    real* G[2];   // G6 and G9 in layout c
+    real* in;
+    real* out;
     int nelmt;
 };
 
@@ -296,13 +300,13 @@ using launch_fn = sycl::event (*)(sycl::queue&, const device_data&);
 template <int F, int batch, int block, bool sub16, bool two_d = false>
 sycl::event launch_sf(sycl::queue& q, const device_data& d)
 {
-    using K = sf_kernel<float, NQ, F, batch>;
+    using K = sf_kernel<real, NQ, F, batch>;
     static_assert(block <= 1024 && block % 16 == 0, "whole sub-groups, at most 1024 work-items");
     const int ngroups = (d.nelmt + batch - 1) / batch;
     const sycl::nd_range<1> range{std::size_t(ngroups) * block, std::size_t(block)};
-    const float* G = d.G[F == 6 ? 0 : 1];
+    const real* G = d.G[F == 6 ? 0 : 1];
     return q.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> lm(sycl::range<1>(K::lmem), cgh);
+        sycl::local_accessor<real, 1> lm(sycl::range<1>(K::lmem), cgh);
         const K k{d.D, G, d.in, d.out, d.nelmt, lm};
         if constexpr (two_d) {
             const sycl::nd_range<2> range2{{std::size_t(ngroups), std::size_t(block)}, {1, std::size_t(block)}};
@@ -349,13 +353,14 @@ int main(int argc, char** argv)
     const std::size_t nelmt = (argc > 1) ? std::size_t(std::atoll(argv[1])) : std::size_t(1) << 17;
     const int ntests = (argc > 2) ? std::atoi(argv[2]) : 10;
 
-    sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::enable_profiling{}}};
-    std::printf("BK5 SYCL: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d, device %s\n", nq - 1, nq, nelmt,
-                nelmt * nq3, ntests, q.get_device().get_info<sycl::info::device::name>().c_str());
+    sycl::queue q{bk::select_device(), sycl::property_list{sycl::property::queue::enable_profiling{}}};
+    std::printf("BK5 SYCL: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d, device %s, real = %s\n", nq - 1, nq,
+                nelmt, nelmt * nq3, ntests, q.get_device().get_info<sycl::info::device::name>().c_str(),
+                bk::real_name());
 
-    const std::vector<float> D = bk::make_test_basis<float>(nq, nq);
-    std::vector<float> in(nelmt * nq3);
-    std::vector<float> G6i(nelmt * 6 * nq3);
+    const std::vector<real> D = bk::make_test_basis<real>(nq, nq);
+    std::vector<real> in(nelmt * nq3);
+    std::vector<real> G6i(nelmt * 6 * nq3);
     bk::fill_random_test_data(in, G6i);   // in in [-1, 1], G6i = 1.5 + [-1, 1]
     std::vector<double> ref(in.size());
     bk::reference_bk5(nq, nelmt, D, G6i, in, ref);
@@ -365,7 +370,7 @@ int main(int argc, char** argv)
     // alignment (default: malloc_device)
     const std::size_t align = std::size_t(bk::env_int("BK_ALIGN", 0));
     const auto dev_alloc = [&](const std::size_t n) {
-        return (align > 0) ? sycl::aligned_alloc_device<float>(align, n, q) : sycl::malloc_device<float>(n, q);
+        return (align > 0) ? sycl::aligned_alloc_device<real>(align, n, q) : sycl::malloc_device<real>(n, q);
     };
 
     // a G is built and copied only if a selected variant uses it
@@ -381,33 +386,33 @@ int main(int argc, char** argv)
     q.copy(in.data(), d.in, in.size());
     for (int g = 0; g < 2; ++g) {
         if (need[g]) {
-            const std::vector<float> Gc = bk::make_bk5_G(G6i, nelmt, nq, g == 0 ? 6 : 9, 2);
+            const std::vector<real> Gc = bk::make_bk5_G(G6i, nelmt, nq, g == 0 ? 6 : 9, 2);
             d.G[g] = dev_alloc(Gc.size());
             q.copy(Gc.data(), d.G[g], Gc.size()).wait_and_throw();
         }
     }
     q.wait_and_throw();
-    G6i = std::vector<float>();
+    G6i = std::vector<real>();
 
-    std::vector<float> out(in.size());
+    std::vector<real> out(in.size());
     for (const variant& v : variants) {
         if (!bk::selected(v.name)) {
             continue;
         }
-        q.memset(d.out, 0, out.size() * sizeof(float)).wait();
+        q.memset(d.out, 0, out.size() * sizeof(real)).wait();
         bk::launch_times t{};
         if (!bk::time_variant(v.name, ntests, [&] { return v.fn(q, d); }, t)) {
             continue;
         }
         q.copy(d.out, out.data(), out.size()).wait();
         const double relerr = bk::rel_maxdiff(out, ref, big);
-        const double bytes = sizeof(float) * double(nelmt) * nq3 * (2.0 + v.F);
+        const double bytes = sizeof(real) * double(nelmt) * nq3 * (2.0 + v.F);
         std::printf("%-15s GDoF/s = %7.3f  GB/s = %6.1f  (device: GDoF/s = %7.3f  GB/s = %6.1f)  relerr = %.1e%s\n",
                     v.name, 1e-9 * in.size() / t.host, 1e-9 * bytes / t.host, 1e-9 * in.size() / t.device,
-                    1e-9 * bytes / t.device, relerr, bk::fail_mark(relerr));
+                    1e-9 * bytes / t.device, relerr, bk::fail_mark<real>(relerr));
     }
     sycl::free(d.D, q);
-    for (float* g : d.G) {
+    for (real* g : d.G) {
         if (g != nullptr) {
             sycl::free(g, q);
         }

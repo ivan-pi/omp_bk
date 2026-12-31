@@ -18,7 +18,7 @@
 //   b  elements per work-group
 // elem: one element per work-item (range; elem_wg128: nd_range, 128 per group;
 //   elem_sg16/32: the same with that sub-group size required; elem_v4: in
-//   and out moved as float4 vectors where the block allows)
+//   and out moved as vectors of four values where the block allows)
 // spec: C_l with nq from a specialization constant (register arrays sized
 // for MAXNQ, loop bounds known at JIT time); use the bk1_sycl_<p>_jit build for the
 // constant to be folded (an AOT build emulates it as a run-time buffer).
@@ -26,7 +26,8 @@
 // Data: pseudo-random in and JxW (bk::fill_random_test_data), basis
 // cos(i * nq + p).  The check is against a double-precision CPU reference:
 // the largest difference relative to the largest |reference| (float
-// rounding gives ~1e-7; an indexing error gives ~1).
+// rounding gives ~1e-7; an indexing error gives ~1).  The kernels run in
+// bk::real (float, or double with -DBK_REAL=double).
 
 #include <sycl/sycl.hpp>
 
@@ -54,6 +55,7 @@
 
 namespace {
 
+using bk::real;
 using bk1gpu::gs_steps;
 namespace syclex = sycl::ext::oneapi::experimental;
 
@@ -313,7 +315,7 @@ struct seven_step_spec {
 // one element per work-item (the reference SumFactorization's structure, as
 // the OpenMP `teams loop` kernel): private work arrays, no local memory and
 // no barriers; the lanes of a sub-group run across elements.  Fast while the
-// 2 * nq^3 private floats stay in registers (p = 1, 2); from p = 4 they spill.
+// 2 * nq^3 private values stay in registers (p = 1, 2); from p = 4 they spill.
 // JxW is the transposed per-element layout the harness passes to all
 // kernels, JxW_t(e, r, q, p).
 // ---------------------------------------------------------------------------
@@ -343,8 +345,9 @@ struct one_element {
         // w1(p, j, k) = sum_i in(i, j, k) B(i, p)
         T u[nm3];
         if constexpr (vec_io && nm3 % 4 == 0) {
-            // the element's block is nm3 floats, a multiple of 16 bytes: load it
-            // as float4 vectors (one 4-wide message per lane instead of four)
+            // the element's block is nm3 values, a multiple of four (16 bytes
+            // in float, 32 in double, the alignment of the vector): load it as
+            // vectors of four (one 4-wide message per lane instead of four)
             UNROLL
             for (int i = 0; i < nm3; i += 4) {
                 const sycl::vec<T, 4> v = *reinterpret_cast<const sycl::vec<T, 4>*>(ei + i);
@@ -494,10 +497,10 @@ struct elem_nd {
 // harness
 // ---------------------------------------------------------------------------
 struct device_data {
-    float* basis;
-    float* JxW_t;
-    float* in;
-    float* out;
+    real* basis;
+    real* JxW_t;
+    real* in;
+    real* out;
     int nelmt;
 };
 
@@ -506,11 +509,11 @@ using launch_fn = sycl::event (*)(sycl::queue&, const device_data&);
 template <int nq, int batch, bool copy, bool local_fence, int sg>
 sycl::event launch(sycl::queue& q, const device_data& d)
 {
-    using K = seven_step<float, nq, batch, copy, local_fence>;
+    using K = seven_step<real, nq, batch, copy, local_fence>;
     const int ngroups = (d.nelmt + batch - 1) / batch;
     const sycl::nd_range<1> range{std::size_t(ngroups) * K::block, std::size_t(K::block)};
     return q.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> lm(sycl::range<1>(K::lmem), cgh);
+        sycl::local_accessor<real, 1> lm(sycl::range<1>(K::lmem), cgh);
         const K k{d.basis, d.JxW_t, d.in, d.out, d.nelmt, lm};
         if constexpr (sg > 0) {
             cgh.parallel_for(range, with_sg<K, sg>{k});
@@ -531,8 +534,8 @@ sycl::event launch_spec(sycl::queue& q, const device_data& d)
         if constexpr (nqc == 0) {
             cgh.set_specialization_constant<nq_id>(nq);
         }
-        sycl::local_accessor<float, 1> lm(sycl::range<1>(batch * 2 * nq * nq * nq), cgh);
-        cgh.parallel_for(range, seven_step_spec<float, batch, nqc>{d.basis, d.JxW_t, d.in, d.out, d.nelmt, lm});
+        sycl::local_accessor<real, 1> lm(sycl::range<1>(batch * 2 * nq * nq * nq), cgh);
+        cgh.parallel_for(range, seven_step_spec<real, batch, nqc>{d.basis, d.JxW_t, d.in, d.out, d.nelmt, lm});
     });
 }
 
@@ -541,11 +544,11 @@ template <int batch, int block, bool pad, bool block_io>
 sycl::event launch_opt(sycl::queue& q, const device_data& d)
 {
     using S = bk1opt::fixed_shape<NQ, batch, block, pad>;
-    using K = bk1opt::opt_kernel<float, S, block_io>;
+    using K = bk1opt::opt_kernel<real, S, block_io>;
     const int ngroups = (d.nelmt + batch - 1) / batch;
     const sycl::nd_range<1> range{std::size_t(ngroups) * block, std::size_t(block)};
     return q.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> lm(sycl::range<1>(bk1opt::opt_lmem(S::P)), cgh);
+        sycl::local_accessor<real, 1> lm(sycl::range<1>(bk1opt::opt_lmem(S::P)), cgh);
         cgh.parallel_for(range, K{d.basis, d.JxW_t, d.in, d.out, d.nelmt, lm});
     });
 }
@@ -553,7 +556,7 @@ sycl::event launch_opt(sycl::queue& q, const device_data& d)
 template <int wg, int sg = 0, bool vec_io = false>
 sycl::event launch_elem(sycl::queue& q, const device_data& d)
 {
-    using K = one_element<float, NQ, vec_io>;
+    using K = one_element<real, NQ, vec_io>;
     const K k{d.basis, d.JxW_t, d.in, d.out, d.nelmt};
     if constexpr (wg == 0) {
         return q.submit([&](sycl::handler& cgh) {
@@ -645,34 +648,42 @@ int main(int argc, char** argv)
     } else if (in_order) {
         props = sycl::property_list{sycl::property::queue::in_order{}};
     }
-    sycl::queue q{sycl::gpu_selector_v, props};
-    std::printf("BK1 SYCL: p = %d, nq = %d, nelmt = %zu, ntests = %d, device %s\n", nq - 2, nq, nelmt,
-                ntests, q.get_device().get_info<sycl::info::device::name>().c_str());
+    sycl::queue q{bk::select_device(), props};
+    std::printf("BK1 SYCL: p = %d, nq = %d, nelmt = %zu, ntests = %d, device %s, real = %s\n", nq - 2, nq,
+                nelmt, ntests, q.get_device().get_info<sycl::info::device::name>().c_str(), bk::real_name());
 
-    const std::vector<float> basis = bk::make_test_basis<float>(nm, nq);
-    std::vector<float> JxW(nelmt * nq * nq * nq);
-    std::vector<float> in(nelmt * nm * nm * nm);
+    const std::vector<real> basis = bk::make_test_basis<real>(nm, nq);
+    std::vector<real> JxW(nelmt * nq * nq * nq);
+    std::vector<real> in(nelmt * nm * nm * nm);
     bk::fill_random_test_data(in, JxW);
-    const std::vector<float> JxW_t = bk::transpose_jxw(JxW, nelmt, nq);
+    const std::vector<real> JxW_t = bk::transpose_jxw(JxW, nelmt, nq);
     std::vector<double> ref(in.size());
     bk::reference_bk1(nq, nelmt, basis, JxW, in, ref);
     const double big = bk::max_abs(ref);
 
-    device_data d{sycl::malloc_device<float>(basis.size(), q), sycl::malloc_device<float>(JxW_t.size(), q),
-                  sycl::malloc_device<float>(in.size(), q), sycl::malloc_device<float>(in.size(), q),
-                  static_cast<int>(nelmt)};
+    // in and out aligned for elem_v4's vectors of four values (32 bytes in
+    // double; malloc_device as before in float)
+    const auto dev_alloc = [&](const std::size_t n) {
+        if constexpr (sizeof(real) == sizeof(float)) {
+            return sycl::malloc_device<real>(n, q);
+        } else {
+            return sycl::aligned_alloc_device<real>(alignof(sycl::vec<real, 4>), n, q);
+        }
+    };
+    device_data d{sycl::malloc_device<real>(basis.size(), q), sycl::malloc_device<real>(JxW_t.size(), q),
+                  dev_alloc(in.size()), dev_alloc(in.size()), static_cast<int>(nelmt)};
     q.copy(basis.data(), d.basis, basis.size());
     q.copy(JxW_t.data(), d.JxW_t, JxW_t.size());
     q.copy(in.data(), d.in, in.size());
     q.wait_and_throw();
 
-    const double bytes = sizeof(float) * (2.0 * in.size() + JxW.size());
-    std::vector<float> out(in.size());
+    const double bytes = sizeof(real) * (2.0 * in.size() + JxW.size());
+    std::vector<real> out(in.size());
     for (const variant& v : variants) {
         if (!bk::selected(v.name)) {
             continue;
         }
-        q.memset(d.out, 0, out.size() * sizeof(float)).wait();
+        q.memset(d.out, 0, out.size() * sizeof(real)).wait();
         bk::launch_times t{};
         if (!bk::time_variant(v.name, ntests, [&] { return v.fn(q, d); }, t, profile)) {
             continue;
@@ -681,7 +692,7 @@ int main(int argc, char** argv)
         const double relerr = bk::rel_maxdiff(out, ref, big);
         std::printf("%-14s GDoF/s = %7.3f  GB/s = %6.1f  (device: GDoF/s = %7.3f  GB/s = %6.1f)  relerr = %.1e%s\n",
                     v.name, 1e-9 * in.size() / t.host, 1e-9 * bytes / t.host,
-                    1e-9 * in.size() / t.device, 1e-9 * bytes / t.device, relerr, bk::fail_mark(relerr));
+                    1e-9 * in.size() / t.device, 1e-9 * bytes / t.device, relerr, bk::fail_mark<real>(relerr));
     }
     sycl::free(d.basis, q);
     sycl::free(d.JxW_t, q);

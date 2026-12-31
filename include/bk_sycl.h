@@ -1,6 +1,7 @@
-// bk_sycl.h -- timing of the SYCL harnesses (sycl/, tinytc/): one warm-up
-// launch, then the best host time (submit to completion) and the best
-// device time (event profiling) over ntests launches.
+// bk_sycl.h -- device selection and timing of the SYCL harnesses (sycl/,
+// tinytc/): one warm-up launch, then the best host time (submit to
+// completion) and the best device time (event profiling) over ntests
+// launches.
 
 #ifndef BK_SYCL_H
 #define BK_SYCL_H
@@ -10,9 +11,23 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace bk {
+
+// The device of the sycl/ harnesses: the GPU, or with BK_SYCL_DEVICE=cpu the
+// CPU device (a JIT build, BK_GPU_DEVICE=jit), to check the kernels on a
+// machine without a supported GPU; the timings mean nothing there.
+inline sycl::device select_device()
+{
+    const char* want = std::getenv("BK_SYCL_DEVICE");
+    if (want != nullptr && std::strcmp(want, "cpu") == 0) {
+        return sycl::device{sycl::cpu_selector_v};
+    }
+    return sycl::device{sycl::gpu_selector_v};
+}
 
 struct launch_times {
     double host;

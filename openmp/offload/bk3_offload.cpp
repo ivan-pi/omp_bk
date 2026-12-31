@@ -1,6 +1,7 @@
 // bk3_offload.cpp -- BK3 (Poisson operator) kernel variants in OpenMP
 // offload, one order per build (-DNQ=nq, nq = p + 2), every variant timed
-// and checked against the double-precision CPU reference.  The kernels of
+// and checked against the double-precision CPU reference, in bk::real
+// (float, or double with -DBK_REAL=double).  The kernels of
 // sycl/bk3_sycl.cpp (steps in include/bk3_gpu_steps.h) with the work arrays
 // at team scope, which icpx places in SLM, and an `omp for` per step.  (icpx
 // 2026.1 rejects `omp allocate(...) allocator(omp_pteam_mem_alloc)` for
@@ -42,6 +43,8 @@
 #endif
 
 namespace {
+
+using bk::real;
 
 inline int g_grid = 0;   // BK_TEAMS
 
@@ -223,21 +226,21 @@ void bk3_sf(const std::size_t nelmt, const T* __restrict__ gB, const T* __restri
     }
 }
 
-using kernel_fn = void (*)(std::size_t, const float*, const float*, const float*, const float*, float*);
+using kernel_fn = void (*)(std::size_t, const real*, const real*, const real*, const real*, real*);
 
 struct variant {
     const char* name;
     kernel_fn fn;
 };
 
-#define CU(B, R, SUFFIX) {"cu_b" #B SUFFIX, &bk3_cu<float, NQ, bk3gpu::cu_batch(NQ, B), R>}
-#define SF(B, R, SUFFIX) {"sf_b" #B SUFFIX, &bk3_sf<float, NQ, bk3gpu::sf_batch(NQ, B), R>}
+#define CU(B, R, SUFFIX) {"cu_b" #B SUFFIX, &bk3_cu<real, NQ, bk3gpu::cu_batch(NQ, B), R>}
+#define SF(B, R, SUFFIX) {"sf_b" #B SUFFIX, &bk3_sf<real, NQ, bk3gpu::sf_batch(NQ, B), R>}
 
 const variant variants[] = {
 #ifndef BK_NO_BASELINES
     // the driver's one-element-per-thread kernel: a baseline, 30-170x slower
     // than the best variants on the A770 (the check is the host reference)
-    {"ref", &bk::SumFactorization<float, NQ>},
+    {"ref", &bk::SumFactorization<real, NQ>},
 #endif
     CU(1, false, ""), CU(2, false, ""), CU(4, false, ""), CU(1, true, "r"), CU(2, true, "r"),
     SF(1, false, ""), SF(2, false, ""), SF(4, false, ""), SF(1, true, "r"), SF(2, true, "r"),
@@ -253,28 +256,28 @@ int main(int argc, char** argv)
     const int ntests = (argc > 2) ? std::atoi(argv[2]) : 10;
     g_grid = bk::env_int("BK_TEAMS", 0);
 
-    const std::vector<float> basis = bk::make_test_basis<float>(nm, nq);
-    const std::vector<float> D = bk::make_test_basis<float>(nq, nq);
-    std::vector<float> in(nelmt * nm * nm * nm);
-    std::vector<float> G(nelmt * 6 * nq * nq * nq);
+    const std::vector<real> basis = bk::make_test_basis<real>(nm, nq);
+    const std::vector<real> D = bk::make_test_basis<real>(nq, nq);
+    std::vector<real> in(nelmt * nm * nm * nm);
+    std::vector<real> G(nelmt * 6 * nq * nq * nq);
     bk::fill_random_test_data(in, G);   // in in [-1, 1], G = 1.5 + [-1, 1]
     std::vector<double> ref(in.size());
     bk::reference_bk3(nq, nelmt, basis, D, G, in, ref);
     const double big = bk::max_abs(ref);
-    std::vector<float> out(in.size());
-    std::printf("BK3 offload: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d\n", nq - 2, nq, nelmt,
-                in.size(), ntests);
+    std::vector<real> out(in.size());
+    std::printf("BK3 offload: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d, real = %s\n", nq - 2, nq, nelmt,
+                in.size(), ntests, bk::real_name());
 
     // the arrays stay on the device across the variants; each variant's
     // output is zeroed on the device and copied back after its runs
-    const float* d_basis = basis.data();
-    const float* d_D = D.data();
-    const float* d_G = G.data();
-    const float* d_in = in.data();
-    float* d_out = out.data();
+    const real* d_basis = basis.data();
+    const real* d_D = D.data();
+    const real* d_G = G.data();
+    const real* d_in = in.data();
+    real* d_out = out.data();
     const std::size_t n_in = in.size();
     const std::size_t n_G = G.size();
-    const double bytes = sizeof(float) * (2.0 * n_in + n_G);
+    const double bytes = sizeof(real) * (2.0 * n_in + n_G);
     #pragma omp target data map(to: d_basis[:nm*nq], d_D[:nq*nq], d_G[:n_G], d_in[:n_in]) map(alloc: d_out[:n_in])
     {
         for (std::size_t v = 0; v < std::size(variants); ++v) {
@@ -288,14 +291,14 @@ int main(int argc, char** argv)
             }
             #pragma omp target teams distribute parallel for
             for (std::size_t i = 0; i < n_in; ++i) {
-                d_out[i] = 0.0f;
+                d_out[i] = 0;
             }
             var.fn(nelmt, d_basis, d_D, d_G, d_in, d_out);   // warm-up
             const double t = bk::time_min(ntests, [&] { var.fn(nelmt, d_basis, d_D, d_G, d_in, d_out); });
             #pragma omp target update from(d_out[:n_in])
             const double relerr = bk::rel_maxdiff(out, ref, big);
             std::printf("%-10s GDoF/s = %7.3f  GB/s = %6.1f  time = %8.3f ms  relerr = %.1e%s\n", var.name,
-                        1e-9 * n_in / t, 1e-9 * bytes / t, 1e3 * t, relerr, bk::fail_mark(relerr));
+                        1e-9 * n_in / t, 1e-9 * bytes / t, 1e3 * t, relerr, bk::fail_mark<real>(relerr));
         }
     }
     return 0;

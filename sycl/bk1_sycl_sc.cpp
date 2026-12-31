@@ -31,6 +31,7 @@
 
 #include "bk_common.h"
 #include "bk_harness.h"
+#include "bk_sycl.h"
 #include "bk1_gpu.h"
 #include "bk1_sycl_opt.h"
 
@@ -146,23 +147,23 @@ int main(int argc, char** argv)
     const std::size_t nelmt = (argc > 2) ? std::size_t(std::atoll(argv[2])) : std::size_t(1) << 17;
     const int ntests = (argc > 3) ? std::atoi(argv[3]) : 20;
 
-    sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::enable_profiling{}}};
-    std::printf("BK1 SYCL sc: p = %d, nq = %d, nelmt = %zu, ntests = %d, device %s\n", nq - 2, nq, nelmt, ntests,
-                q.get_device().get_info<sycl::info::device::name>().c_str());
+    sycl::queue q{bk::select_device(), sycl::property_list{sycl::property::queue::enable_profiling{}}};
+    std::printf("BK1 SYCL sc: p = %d, nq = %d, nelmt = %zu, ntests = %d, device %s, real = %s\n", nq - 2, nq, nelmt,
+                ntests, q.get_device().get_info<sycl::info::device::name>().c_str(), bk::real_name());
 
-    const std::vector<float> basis = bk::make_test_basis<float>(nm, nq);
-    std::vector<float> JxW(nelmt * nq * nq * nq);
-    std::vector<float> in(nelmt * nm * nm * nm);
+    const std::vector<bk::real> basis = bk::make_test_basis<bk::real>(nm, nq);
+    std::vector<bk::real> JxW(nelmt * nq * nq * nq);
+    std::vector<bk::real> in(nelmt * nm * nm * nm);
     bk::fill_random_test_data(in, JxW);
-    const std::vector<float> JxW_t = bk::transpose_jxw(JxW, nelmt, nq);
+    const std::vector<bk::real> JxW_t = bk::transpose_jxw(JxW, nelmt, nq);
     std::vector<double> ref(in.size());
     bk::reference_bk1(nq, nelmt, basis, JxW, in, ref);
     const double big = bk::max_abs(ref);
 
-    float* d_basis = sycl::malloc_device<float>(basis.size(), q);
-    float* d_JxW_t = sycl::malloc_device<float>(JxW_t.size(), q);
-    float* d_in = sycl::malloc_device<float>(in.size(), q);
-    float* d_out = sycl::malloc_device<float>(in.size(), q);
+    bk::real* d_basis = sycl::malloc_device<bk::real>(basis.size(), q);
+    bk::real* d_JxW_t = sycl::malloc_device<bk::real>(JxW_t.size(), q);
+    bk::real* d_in = sycl::malloc_device<bk::real>(in.size(), q);
+    bk::real* d_out = sycl::malloc_device<bk::real>(in.size(), q);
     q.copy(basis.data(), d_basis, basis.size());
     q.copy(JxW_t.data(), d_JxW_t, JxW_t.size());
     q.copy(in.data(), d_in, in.size());
@@ -171,8 +172,8 @@ int main(int argc, char** argv)
     const std::string shape_env = bk::get_env("BK_SHAPE").value_or("");
     const std::vector<shape> shapes = shape_env.empty() ? default_shapes(nq) : env_shapes(nq, shape_env);
     const std::size_t lmem_max = q.get_device().get_info<sycl::info::device::local_mem_size>();
-    const double bytes = sizeof(float) * (2.0 * in.size() + JxW.size());
-    std::vector<float> out(in.size());
+    const double bytes = sizeof(bk::real) * (2.0 * in.size() + JxW.size());
+    std::vector<bk::real> out(in.size());
     for (std::size_t v = 0; v < shapes.size(); ++v) {
         const shape& s = shapes[v];
         if (!bk::selected(s.name.c_str())) {
@@ -189,17 +190,17 @@ int main(int argc, char** argv)
             continue;
         }
         if (!bk1opt::opt_valid(s.P) || (s.block_io && s.P.block % 16 != 0) ||
-            sizeof(float) * bk1opt::opt_lmem(s.P) > lmem_max) {
+            sizeof(bk::real) * bk1opt::opt_lmem(s.P) > lmem_max) {
             std::printf("%-14s skipped: batch %d, block %d does not fit\n", s.name.c_str(), s.P.batch, s.P.block);
             continue;
         }
         const auto launch = [&]() {
             if (s.block_io) {
-                return bk1opt::launch_sc<float, true>(q, s.P, d_basis, d_JxW_t, d_in, d_out, int(nelmt));
+                return bk1opt::launch_sc<bk::real, true>(q, s.P, d_basis, d_JxW_t, d_in, d_out, int(nelmt));
             }
-            return bk1opt::launch_sc<float, false>(q, s.P, d_basis, d_JxW_t, d_in, d_out, int(nelmt));
+            return bk1opt::launch_sc<bk::real, false>(q, s.P, d_basis, d_JxW_t, d_in, d_out, int(nelmt));
         };
-        q.memset(d_out, 0, out.size() * sizeof(float)).wait();
+        q.memset(d_out, 0, out.size() * sizeof(bk::real)).wait();
         double t_first = 0;
         double t_dev = 1e30;
         double t_host = 1e30;
@@ -226,7 +227,7 @@ int main(int argc, char** argv)
         std::printf("%-14s GDoF/s = %7.3f  GB/s = %6.1f  (device: GDoF/s = %7.3f  GB/s = %6.1f)  relerr = %.1e%s"
                     "  [b%d w%d, jit %.2f s]\n",
                     s.name.c_str(), 1e-9 * in.size() / t_host, 1e-9 * bytes / t_host, 1e-9 * in.size() / t_dev,
-                    1e-9 * bytes / t_dev, relerr, bk::fail_mark(relerr), s.P.batch, s.P.block, t_first);
+                    1e-9 * bytes / t_dev, relerr, bk::fail_mark<bk::real>(relerr), s.P.batch, s.P.block, t_first);
     }
     sycl::free(d_basis, q);
     sycl::free(d_JxW_t, q);

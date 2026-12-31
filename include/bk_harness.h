@@ -1,6 +1,7 @@
 // bk_harness.h -- host side of the GPU kernel harnesses (openmp/offload/,
 // sycl/, tinytc/): kernel selection, the double-precision references of BK1,
 // BK3 and BK5 (host OpenMP), the data layouts and the accuracy check.  No SYCL.
+// The data type T is float or double (bk::real in the GPU programs).
 
 #ifndef BK_HARNESS_H
 #define BK_HARNESS_H
@@ -61,7 +62,7 @@ constexpr int ref_max_nq = 12;
 inline bool ref_parallel() { return env_int("BK_PARALLEL", 1) != 0; }
 
 // Largest |out - ref| relative to the largest |ref|: float rounding gives
-// ~1e-7, an indexing error ~1.
+// ~1e-7, double rounding ~1e-15, an indexing error ~1.
 inline double max_abs(const std::vector<double>& ref)
 {
     double big = 0.0;
@@ -71,7 +72,8 @@ inline double max_abs(const std::vector<double>& ref)
     return big;
 }
 
-inline double rel_maxdiff(const std::vector<float>& out, const std::vector<double>& ref, const double big)
+template <typename T>
+double rel_maxdiff(const std::vector<T>& out, const std::vector<double>& ref, const double big)
 {
     double diff = 0.0;
     [[maybe_unused]] const bool parallel = ref_parallel();
@@ -82,13 +84,26 @@ inline double rel_maxdiff(const std::vector<float>& out, const std::vector<doubl
     return diff / big;
 }
 
-inline const char* fail_mark(const double relerr) { return (relerr < 1e-5) ? "" : "  FAIL"; }
+// The check's threshold for results computed in T.  float: 1e-5, where
+// rounding gives 1e-7 to 5e-7.  double: 1e-12; the double results differ
+// from the double reference by the summation order (and FMA contraction)
+// only, measured at up to 8e-16 over the BK1, BK3 and BK5 offload variants
+// at every order (host run), so 1e-12 leaves three orders of margin and is
+// still far below the 1e-7 a single-precision intermediate would give.
+template <typename T>
+constexpr double relerr_tol = (sizeof(T) == sizeof(double)) ? 1e-12 : 1e-5;
+
+// T: the precision of the checked result (float unless named, as the
+// float-only harnesses tinytc/ and cm/ call it)
+template <typename T = float>
+const char* fail_mark(const double relerr) { return (relerr < relerr_tol<T>) ? "" : "  FAIL"; }
 
 // BK1: JxW(e, p, q, r) -> JxW_t(e, r, q, p), for the kernels that read it
 // transposed.
-inline std::vector<float> transpose_jxw(const std::vector<float>& JxW, const std::size_t nelmt, const int nq)
+template <typename T>
+std::vector<T> transpose_jxw(const std::vector<T>& JxW, const std::size_t nelmt, const int nq)
 {
-    std::vector<float> JxW_t(JxW.size());
+    std::vector<T> JxW_t(JxW.size());
     for (std::size_t e = 0; e < nelmt; ++e) {
         for (int p = 0; p < nq; ++p) {
             for (int q = 0; q < nq; ++q) {
@@ -103,8 +118,8 @@ inline std::vector<float> transpose_jxw(const std::vector<float>& JxW, const std
 
 // BK1 and BK3, one element in double: u(p,q,r) = sum in(i,j,k) B(i,p)
 // B(j,q) B(k,r) through a(p,j,k) and b(p,q,k)
-inline void ref_interp(const int nq, const std::vector<float>& basis, const float* in, double* a, double* b,
-                       double* u)
+template <typename T>
+void ref_interp(const int nq, const std::vector<T>& basis, const T* in, double* a, double* b, double* u)
 {
     const int nm = nq - 1;
     for (int p = 0; p < nq; ++p) {
@@ -143,8 +158,8 @@ inline void ref_interp(const int nq, const std::vector<float>& basis, const floa
 }
 
 // the transpose: out(i,j,k) = sum u(p,q,r) B(i,p) B(j,q) B(k,r)
-inline void ref_interp_back(const int nq, const std::vector<float>& basis, const double* u, double* a, double* b,
-                            double* out)
+template <typename T>
+void ref_interp_back(const int nq, const std::vector<T>& basis, const double* u, double* a, double* b, double* out)
 {
     const int nm = nq - 1;
     for (int p = 0; p < nq; ++p) {
@@ -183,8 +198,9 @@ inline void ref_interp_back(const int nq, const std::vector<float>& basis, const
 }
 
 // BK1 in double: in(e, i, j, k), basis(i, p), JxW(e, p, q, r) -> out(e, i, j, k).
-inline void reference_bk1(const int nq, const std::size_t nelmt, const std::vector<float>& basis,
-                          const std::vector<float>& JxW, const std::vector<float>& in, std::vector<double>& out)
+template <typename T>
+void reference_bk1(const int nq, const std::size_t nelmt, const std::vector<T>& basis, const std::vector<T>& JxW,
+                   const std::vector<T>& in, std::vector<double>& out)
 {
     assert(nq <= ref_max_nq);
     const int nm3 = (nq - 1) * (nq - 1) * (nq - 1);
@@ -217,11 +233,12 @@ constexpr int bk5_sym[9] = {0, 1, 2, 1, 3, 4, 2, 4, 5};
 // G with F = 6 (symmetric) or 9 (full, row-major) factors per point in
 // layout 0: factor-major G(f, i, j, k), 1: interleaved G(i, j, f, k) or
 // 2: column G(f, k, i, j), built from G6i.
-inline std::vector<float> make_bk5_G(const std::vector<float>& G6i, const std::size_t nelmt, const int nq,
-                                     const int F, const int layout)
+template <typename T>
+std::vector<T> make_bk5_G(const std::vector<T>& G6i, const std::size_t nelmt, const int nq, const int F,
+                          const int layout)
 {
     const int nq3 = nq * nq * nq;
-    std::vector<float> G(nelmt * F * nq3);
+    std::vector<T> G(nelmt * F * nq3);
     for (std::size_t e = 0; e < nelmt; ++e) {
         for (int i = 0; i < nq; ++i) {
             for (int j = 0; j < nq; ++j) {
@@ -244,8 +261,9 @@ inline std::vector<float> make_bk5_G(const std::vector<float>& G6i, const std::s
 }
 
 // BK5 in double: in(e, i, j, k), D(i, n), G6i -> out(e, i, j, k).
-inline void reference_bk5(const int nq, const std::size_t nelmt, const std::vector<float>& D,
-                          const std::vector<float>& G6i, const std::vector<float>& in, std::vector<double>& out)
+template <typename T>
+void reference_bk5(const int nq, const std::size_t nelmt, const std::vector<T>& D, const std::vector<T>& G6i,
+                   const std::vector<T>& in, std::vector<double>& out)
 {
     assert(nq <= ref_max_nq);
     const int nq3 = nq * nq * nq;
@@ -255,8 +273,8 @@ inline void reference_bk5(const int nq, const std::size_t nelmt, const std::vect
         double rr[ref_max_nq * ref_max_nq * ref_max_nq];
         double rs[ref_max_nq * ref_max_nq * ref_max_nq];
         double rt[ref_max_nq * ref_max_nq * ref_max_nq];
-        const float* ei = in.data() + e * nq3;
-        const float* eG = G6i.data() + e * 6 * nq3;
+        const T* ei = in.data() + e * nq3;
+        const T* eG = G6i.data() + e * 6 * nq3;
         for (int i = 0; i < nq; ++i) {
             for (int j = 0; j < nq; ++j) {
                 for (int k = 0; k < nq; ++k) {
@@ -296,9 +314,9 @@ inline void reference_bk5(const int nq, const std::size_t nelmt, const std::vect
 // (six symmetric factors rr rs rt ss st tt, factor-major) -> out(e, i, j, k):
 // interpolate, derivatives with D(n, p), fluxes with G, transposed
 // derivatives with D(p, n), interpolate back (openmp/bk3_sumfact.h).
-inline void reference_bk3(const int nq, const std::size_t nelmt, const std::vector<float>& basis,
-                          const std::vector<float>& D, const std::vector<float>& G,
-                          const std::vector<float>& in, std::vector<double>& out)
+template <typename T>
+void reference_bk3(const int nq, const std::size_t nelmt, const std::vector<T>& basis, const std::vector<T>& D,
+                   const std::vector<T>& G, const std::vector<T>& in, std::vector<double>& out)
 {
     assert(nq <= ref_max_nq);
     const int nm3 = (nq - 1) * (nq - 1) * (nq - 1);
@@ -313,7 +331,7 @@ inline void reference_bk3(const int nq, const std::size_t nelmt, const std::vect
         double fr[box];
         double fs[box];
         double ft[box];
-        const float* eG = G.data() + e * 6 * nq3;
+        const T* eG = G.data() + e * 6 * nq3;
         const auto Dm = [&](const int n, const int p) { return double(D[n * nq + p]); };
         ref_interp(nq, basis, in.data() + e * nm3, a, b, u);
         for (int p = 0; p < nq; ++p) {

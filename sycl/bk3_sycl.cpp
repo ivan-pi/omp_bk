@@ -1,6 +1,7 @@
 // bk3_sycl.cpp -- BK3 (Poisson operator) kernel variants in SYCL, one order
 // per build (-DNQ=nq, nq = p + 2), every variant timed and checked against
-// the double-precision CPU reference.  G stays in BK3's factor-major layout
+// the double-precision CPU reference.  The kernels run in bk::real (float,
+// or double with -DBK_REAL=double).  G stays in BK3's factor-major layout
 // G(e, f, p, q, r); the steps are in include/bk3_gpu_steps.h.
 //
 //   scripts/build.sh bk3_sycl_<p>       (-> build/a770/bk3_sycl_<p>)
@@ -18,7 +19,7 @@
 //                    c  carry the column in registers between steps 3, 5, 7
 //                    p  box strides with the fewest bank conflicts
 //                    r  B and D held in registers (pays off at SIMD8 only)
-//   _sg8           sub-group size 8 (SIMD8: twice the registers per
+//   _sg<n>         sub-group size n = BK_SG_NARROW: 8 by default (SIMD8: twice the registers per
 //                  work-item; IGC picks SIMD16 otherwise)
 // A variant whose batch is clamped to an earlier one's is the same kernel and
 // is reported as such instead of being run again.
@@ -41,12 +42,17 @@
 #ifndef NQ
 #define NQ 6
 #endif
+#ifndef BK_SG_NARROW
+#define BK_SG_NARROW 8
+#endif
 
 namespace {
 
-using local = sycl::local_accessor<float, 1>;
+using bk::real;
 
-float* ptr(const local& a) { return a.get_multi_ptr<sycl::access::decorated::no>().get(); }
+using local = sycl::local_accessor<real, 1>;
+
+real* ptr(const local& a) { return a.get_multi_ptr<sycl::access::decorated::no>().get(); }
 
 // ---------------------------------------------------------------------------
 // cu: one accessor per SLM array, so the compiler knows that a store to a
@@ -58,15 +64,15 @@ struct cu_kernel {
     static constexpr int nq2 = nq * nq;
     static constexpr int nq3 = nq2 * nq;
     static constexpr int nm3 = nm * nm * nm;
-    static_assert((nm * nq + nq2 + 4 * batch * nq3) * 4 <= 61440, "SLM within 60 KB");
-    using interp = bk1gpu::gs_steps<float, nq>;
-    using steps = bk3gpu::cu_steps<float, nq>;
+    static_assert((nm * nq + nq2 + 4 * batch * nq3) * bk::real_bytes <= 61440, "SLM within 60 KB");
+    using interp = bk1gpu::gs_steps<real, nq>;
+    using steps = bk3gpu::cu_steps<real, nq>;
 
-    const float* basis;
-    const float* dbasis;
-    const float* G;
-    const float* in;
-    float* out;
+    const real* basis;
+    const real* dbasis;
+    const real* G;
+    const real* in;
+    real* out;
     int nelmt;
     local l_basis;
     local l_dbasis;
@@ -79,13 +85,13 @@ struct cu_kernel {
     {
         const int lid = static_cast<int>(it.get_local_id(0));
         const int lsz = static_cast<int>(it.get_local_range(0));
-        float* s_basis = ptr(l_basis);
-        float* s_dbasis = ptr(l_dbasis);
-        float* w0 = ptr(l_wsp0);
-        float* w1 = ptr(l_wsp1);
-        float* rqr = ptr(l_rqr);
-        float* rqs = ptr(l_rqs);
-        float* rqt = w0;
+        real* s_basis = ptr(l_basis);
+        real* s_dbasis = ptr(l_dbasis);
+        real* w0 = ptr(l_wsp0);
+        real* w1 = ptr(l_wsp1);
+        real* rqr = ptr(l_rqr);
+        real* rqs = ptr(l_rqs);
+        real* rqt = w0;
         const auto bar = [&]() { it.barrier(sycl::access::fence_space::local_space); };
         for (int t = lid; t < nm * nq; t += lsz) {
             s_basis[t] = basis[t];
@@ -97,9 +103,9 @@ struct cu_kernel {
         const int nbatches = (nelmt + batch - 1) / batch;
         for (int eb = static_cast<int>(it.get_group(0)); eb < nbatches; eb += static_cast<int>(it.get_group_range(0))) {
             const int cb = std::min(batch, nelmt - eb * batch);
-            const float* b_in = in + std::size_t(eb) * (batch * nm3);
-            const float* b_G = G + std::size_t(eb) * (batch * 6 * nq3);
-            float* b_out = out + std::size_t(eb) * (batch * nm3);
+            const real* b_in = in + std::size_t(eb) * (batch * nm3);
+            const real* b_G = G + std::size_t(eb) * (batch * 6 * nq3);
+            real* b_out = out + std::size_t(eb) * (batch * nm3);
             for (int x = lid; x < cb * nm3; x += lsz) {
                 w0[x] = b_in[x];
             }
@@ -149,17 +155,17 @@ struct cu_kernel {
 // ---------------------------------------------------------------------------
 template <int nq, int batch, bool carry, bool padded, bool breg>
 struct sf_kernel {
-    using steps = bk3gpu::sf_steps<float, nq, padded>;
+    using steps = bk3gpu::sf_steps<real, nq, padded>;
     static constexpr int nm = nq - 1;
     static constexpr int nq2 = nq * nq;
     static constexpr int nm3 = nm * nm * nm;
-    static_assert(3 * batch * steps::ebox * 4 <= 61440, "three SLM boxes within 60 KB");
+    static_assert(3 * batch * steps::ebox * bk::real_bytes <= 61440, "three SLM boxes within 60 KB");
 
-    const float* gB;
-    const float* gD;
-    const float* G;
-    const float* in;
-    float* out;
+    const real* gB;
+    const real* gD;
+    const real* G;
+    const real* in;
+    real* out;
     int nelmt;
     local lU;
     local lR;
@@ -171,21 +177,21 @@ struct sf_kernel {
         const int lsz = static_cast<int>(it.get_local_range(0));
         const int eb = static_cast<int>(it.get_group(0));
         const int cb = std::min(batch, nelmt - eb * batch);
-        const float* b_in = in + std::size_t(eb) * (batch * nm3);
-        const float* b_G = G + std::size_t(eb) * (batch * 6 * nq2 * nq);
-        float* b_out = out + std::size_t(eb) * (batch * nm3);
-        float* U = ptr(lU);
-        float* R = ptr(lR);
-        float* S = ptr(lS);
+        const real* b_in = in + std::size_t(eb) * (batch * nm3);
+        const real* b_G = G + std::size_t(eb) * (batch * 6 * nq2 * nq);
+        real* b_out = out + std::size_t(eb) * (batch * nm3);
+        real* U = ptr(lU);
+        real* R = ptr(lR);
+        real* S = ptr(lS);
         const auto bar = [&]() { it.barrier(sycl::access::fence_space::local_space); };
-        float Bv[nm * nq];
-        float Dv[nq2];
+        real Bv[nm * nq];
+        real Dv[nq2];
         if constexpr (breg) {
-            bk3gpu::load_basis<float, nq>(gB, gD, Bv, Dv);
+            bk3gpu::load_basis<real, nq>(gB, gD, Bv, Dv);
         }
-        const float* B = breg ? Bv : gB;
-        const float* D = breg ? Dv : gD;
-        float ucol[nq];   // carry: this work-item's (q, r) column
+        const real* B = breg ? Bv : gB;
+        const real* D = breg ? Dv : gD;
+        real ucol[nq];   // carry: this work-item's (q, r) column
 
         for (int x = lid; x < cb * nm3; x += lsz) {
             steps::load(x, b_in, S);
@@ -254,11 +260,11 @@ struct with_sg<K, 0, wg> {
 // harness
 // ---------------------------------------------------------------------------
 struct device_data {
-    float* basis;
-    float* D;
-    float* G;
-    float* in;
-    float* out;
+    real* basis;
+    real* D;
+    real* G;
+    real* in;
+    real* out;
     int nelmt;
 };
 
@@ -305,20 +311,28 @@ struct variant {
     launch_fn fn;
 };
 
+// SG: 0 (IGC's choice) or N, the narrow sub-group size BK_SG_NARROW (8 by
+// default; 16 on GPUs without SIMD8 such as the Data Center GPU Max).  The
+// variant names carry the size: _sg8 or _sg16.
+#define BK_STR2(x) #x
+#define BK_STR(x) BK_STR2(x)
+#define SG_NAME "_sg" BK_STR(BK_SG_NARROW)
 #define SG_SUFFIX_0 ""
-#define SG_SUFFIX_8 "_sg8"
-#define CU(B) {"cu_b" #B "_sg8", &launch_cu<bk3gpu::cu_batch(NQ, B), 8>}
+#define SG_SUFFIX_N SG_NAME
+#define SG_VALUE_0 0
+#define SG_VALUE_N BK_SG_NARROW
+#define CU(B) {"cu_b" #B SG_NAME, &launch_cu<bk3gpu::cu_batch(NQ, B), BK_SG_NARROW>}
 // FLAGS spells the bools: c (carry), p (padded), r (breg)
 #define SF(B, FLAGS, SG, C, P, R) \
-    {"sf_b" #B FLAGS SG_SUFFIX_##SG, &launch_sf<bk3gpu::sf_batch(NQ, B, P), SG, C, P, R>}
+    {"sf_b" #B FLAGS SG_SUFFIX_##SG, &launch_sf<bk3gpu::sf_batch(NQ, B, P), SG_VALUE_##SG, C, P, R>}
 
 const variant variants[] = {
     CU(1), CU(2), CU(4),
     SF(1, "", 0, false, false, false), SF(2, "", 0, false, false, false),
     SF(2, "c", 0, true, false, false), SF(4, "c", 0, true, false, false),
-    SF(1, "r", 8, false, false, true), SF(2, "r", 8, false, false, true),
-    SF(1, "cr", 8, true, false, true), SF(2, "cr", 8, true, false, true), SF(4, "cr", 8, true, false, true),
-    SF(1, "cpr", 8, true, true, true), SF(2, "cpr", 8, true, true, true),
+    SF(1, "r", N, false, false, true), SF(2, "r", N, false, false, true),
+    SF(1, "cr", N, true, false, true), SF(2, "cr", N, true, false, true), SF(4, "cr", N, true, false, true),
+    SF(1, "cpr", N, true, true, true), SF(2, "cpr", N, true, true, true),
 };
 
 } // namespace
@@ -331,30 +345,31 @@ int main(int argc, char** argv)
     const int ntests = (argc > 2) ? std::atoi(argv[2]) : 10;
     g_grid = bk::env_int("BK_TEAMS", 0);
 
-    sycl::queue q{sycl::gpu_selector_v, sycl::property_list{sycl::property::queue::enable_profiling{}}};
-    std::printf("BK3 SYCL: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d, device %s\n", nq - 2, nq, nelmt,
-                nelmt * nm * nm * nm, ntests, q.get_device().get_info<sycl::info::device::name>().c_str());
+    sycl::queue q{bk::select_device(), sycl::property_list{sycl::property::queue::enable_profiling{}}};
+    std::printf("BK3 SYCL: p = %d, nq = %d, nelmt = %zu (%zu DoFs), ntests = %d, device %s, real = %s\n", nq - 2, nq,
+                nelmt, nelmt * nm * nm * nm, ntests, q.get_device().get_info<sycl::info::device::name>().c_str(),
+                bk::real_name());
 
-    const std::vector<float> basis = bk::make_test_basis<float>(nm, nq);
-    const std::vector<float> D = bk::make_test_basis<float>(nq, nq);
-    std::vector<float> in(nelmt * nm * nm * nm);
-    std::vector<float> G(nelmt * 6 * nq * nq * nq);
+    const std::vector<real> basis = bk::make_test_basis<real>(nm, nq);
+    const std::vector<real> D = bk::make_test_basis<real>(nq, nq);
+    std::vector<real> in(nelmt * nm * nm * nm);
+    std::vector<real> G(nelmt * 6 * nq * nq * nq);
     bk::fill_random_test_data(in, G);   // in in [-1, 1], G = 1.5 + [-1, 1]
     std::vector<double> ref(in.size());
     bk::reference_bk3(nq, nelmt, basis, D, G, in, ref);
     const double big = bk::max_abs(ref);
 
-    device_data d{sycl::malloc_device<float>(basis.size(), q), sycl::malloc_device<float>(D.size(), q),
-                  sycl::malloc_device<float>(G.size(), q), sycl::malloc_device<float>(in.size(), q),
-                  sycl::malloc_device<float>(in.size(), q), static_cast<int>(nelmt)};
+    device_data d{sycl::malloc_device<real>(basis.size(), q), sycl::malloc_device<real>(D.size(), q),
+                  sycl::malloc_device<real>(G.size(), q), sycl::malloc_device<real>(in.size(), q),
+                  sycl::malloc_device<real>(in.size(), q), static_cast<int>(nelmt)};
     q.copy(basis.data(), d.basis, basis.size());
     q.copy(D.data(), d.D, D.size());
     q.copy(G.data(), d.G, G.size());
     q.copy(in.data(), d.in, in.size());
     q.wait_and_throw();
 
-    const double bytes = sizeof(float) * (2.0 * in.size() + G.size());
-    std::vector<float> out(in.size());
+    const double bytes = sizeof(real) * (2.0 * in.size() + G.size());
+    std::vector<real> out(in.size());
     for (std::size_t v = 0; v < std::size(variants); ++v) {
         const variant& var = variants[v];
         if (!bk::selected(var.name)) {
@@ -364,7 +379,7 @@ int main(int argc, char** argv)
             std::printf("%-12s = %s\n", var.name, same->name);
             continue;
         }
-        q.memset(d.out, 0, out.size() * sizeof(float)).wait();
+        q.memset(d.out, 0, out.size() * sizeof(real)).wait();
         bk::launch_times t{};
         if (!bk::time_variant(var.name, ntests, [&] { return var.fn(q, d); }, t)) {
             continue;
@@ -373,7 +388,7 @@ int main(int argc, char** argv)
         const double relerr = bk::rel_maxdiff(out, ref, big);
         std::printf("%-12s GDoF/s = %7.3f  GB/s = %6.1f  (device: GDoF/s = %7.3f  GB/s = %6.1f)  relerr = %.1e%s\n",
                     var.name, 1e-9 * in.size() / t.host, 1e-9 * bytes / t.host, 1e-9 * in.size() / t.device,
-                    1e-9 * bytes / t.device, relerr, bk::fail_mark(relerr));
+                    1e-9 * bytes / t.device, relerr, bk::fail_mark<real>(relerr));
     }
     sycl::free(d.basis, q);
     sycl::free(d.D, q);
